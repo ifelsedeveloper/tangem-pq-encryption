@@ -1,0 +1,121 @@
+import PQ.Witness
+import PQ.Demand
+
+open TangemPQ TangemPQ.Sphincs TangemPQ.Sponge TangemPQ.OneAccount
+
+private def check (label : String) (ok : Bool) : IO Unit := do
+  unless ok do throw (IO.userError s!"FAILED: {label}")
+  IO.println s!"ok: {label}"
+
+private def flipByte (b : ByteArray) (i : Nat) := b.set! i (b[i]! ^^^ 1)
+
+-- No message is used at registration. The card fixtures below were generated
+-- with noble/secp256k1 using a disposable test scalar of 32 repeated 0x5a bytes.
+private def demandTests (key : ReferenceKey) (m1 m2 : Message) (sig1 : ByteArray) :
+    IO Unit := do
+  let binding : Demand.Binding := {
+    chainId := 1
+    sender := 0x1111111111111111111111111111111111111111
+    cardKey := fixed 33 (be 33 0x029c5530e4385ebc41cdaf8257edf9a2baaf8506a4099103211e6ed7382103ed67)
+  }
+  let seed : Demand.Seed :=
+    0x808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f
+  let phone : Demand.PhoneShare :=
+    0xa622ce4bd1dd827eca7ce7198404bcf17349fae14d4cf6ad8d53927a4015c091
+  let gate := Demand.enroll binding seed phone
+  check "registered Standard PK" (bytes gate.account.pqKey == bytes key.pk && gate.used == 0)
+  let a1 := fixed 64 (be 64 0x971f47bc560e5e1931b37633a1bd2b709c807cf8313681bddd837d7fbd650d43214f7968b01c985f92b5adabb68350ed87b28f045edf6afd47d6c23ba85ef9a4)
+  let a2 := fixed 64 (be 64 0x0def0f6409675126a3e2acd0e6cdff3d68799f793f056ba35cd3e4e392a660105ca82b0dadb2aba175fab748df2834730405d9736331b5e4b0e821085bc3c0a2)
+  let some p1 := select key.selector key.pk m1 | throw (IO.userError "No plan 1")
+  let some p2 := select key.selector key.pk m2 | throw (IO.userError "No plan 2")
+  check "two distinct forests, no preselection at enrollment"
+    (p1.forest.val == 658224 && p2.forest.val == 585803)
+  let (g1, r1) := Demand.request gate m1 (some phone) (some a1)
+  check "on demand: first signature equals Standard vector" (r1 == some sig1)
+  let (g2, noPhone) := Demand.request g1 m2 none (some a2)
+  check "on demand: no phone" noPhone.isNone
+  let (g3, wrongPhone) := Demand.request g2 m2 (some (phone ^^^ 1)) (some a2)
+  check "on demand: wrong phone share" wrongPhone.isNone
+  let (g4, noCard) := Demand.request g3 m2 (some phone) none
+  check "on demand: no card" noCard.isNone
+  let (g5, wrongCard) := Demand.request g4 m2 (some phone) (some a1)
+  check "on demand: old reply for new message" wrongCard.isNone
+  let (g6, r2) := Demand.request g5 m2 (some phone) (some a2)
+  let some sig2 := sign key m2 | throw (IO.userError "Reference signing failed")
+  check "on demand: second forest matches Sign and Verify"
+    (r2 == some sig2 && verify (bytes key.pk) (bytes m2) sig2)
+  let (g7, repeated) := Demand.request g6 m1 (some phone) (some a1)
+  check "on demand: failed and repeated requests all charged"
+    (repeated == some sig1 && g7.used == 7)
+  let mut last := g7
+  for _ in [g7.used:Demand.limit-1] do
+    last := (Demand.request last m1 none none).1
+  let (full, finalSig) := Demand.request last m2 (some phone) (some a2)
+  let (stillFull, denied) := Demand.request full m2 (some phone) (some a2)
+  check "on demand: last allowed request succeeds, then closed"
+    (finalSig == some sig2 && full.used == Demand.limit &&
+     stillFull.used == Demand.limit && denied.isNone)
+
+def main : IO Unit := do
+  check "Keccak-256 empty" (keccak256 .empty ==
+    be 32 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470)
+  check "SHAKE256 empty" (shake256 .empty 32 ==
+    be 32 0x46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762f)
+  -- NIST KMAC256 sample #4.
+  let k := bytes (n := 32) (fun i => (0x40+i.val).toUInt8)
+  check "KMAC256" (kmac256 k (be 4 0x00010203) "My Tagged Application".toUTF8 64 ==
+    be 64 0x20c570c31346f703c9ac36c61c03cb64c3970d0cfc787e9b79599d273a68d2f7f69d4cc3de9d104a351689f27cf6f5951f0103f33f4f24871024d9c27773a8dd)
+  -- Public vectors from leansphincs 0.2.0, tests/vectors.rs (Standard).
+  let key := keygen (fun i => (0x80+i.val).toUInt8)
+  let msg : Message := fun i => (0xa0+i.val).toUInt8
+  let pk := bytes key.pk
+  check "Standard public key" (pk ==
+    be 40 0x4b63438300850703518aa350eae47e8f786ec3f6759fa3bee2fadfab29a18c6a067d5ec9a48c4e48)
+  let some sig := sign key msg | throw (IO.userError "Signing failed")
+  check "Standard signature (SHAKE256 of all 6772 reference bytes)"
+    (sig.size == 6772 && shake256 sig 32 ==
+      be 32 0x61d35520260ceebe5bd63bc42d7e5f820aa269dfff1015b1d84350132e9478d5)
+  let m := bytes msg
+  check "native Verify" (verify pk m sig)
+  check "reject changed message or PK" (!verify pk (flipByte m 0) sig && !verify (flipByte pk 39) m sig)
+  check "reject truncated or extended signature"
+    (!verify pk m (sig.extract 0 6771) && !verify pk m (sig.push 0))
+  for i in [0, 20, 40, 3760, 4664, 5568, 6771] do
+    check s!"reject changed byte {i}" (!verify pk m (flipByte sig i))
+  let m2 := fixed 40 (be 40 0x6bc9)
+  let some plan := select key.selector key.pk m2 | throw (IO.userError "No plan")
+  check "randomizer carry" (plan.randomizer.toNat == 0x433b7409dd40fb6d951bd3dc7053af50a88e01ab)
+
+  -- Disposable software fixture from noble/curves; no real card data.
+  let account : Account := {
+    chainId := 1
+    sender := 0x1111111111111111111111111111111111111111
+    pqKey := key.pk
+    cardKey := fixed 33 (be 33 0x033dc3ec35c18a9f3a7a4c9a15c88f97fec7567d82abcd91e902ec6f022b614d2e)
+  }
+  let reply := fixed 64 (be 64 0x1d103ad281954d7b2ca6c33cedc82736712d376631f5f2089ff1fdbab45efa773aa0e4f2103617b2c22aec2a74ad99a32bfacc9b89cc27220874c320de9297a3)
+  check "card digest matches viem"
+    (bytes (Card.digest account.toPublicAccount msg) ==
+      be 32 0xf7d7a8d1eaebf3e838beb3e8588f936eb884ba31e38610ca53dfdc9ad56f6c5a)
+  let w : Witness.Ideal := ⟨account, key.selector, fixed 32 k⟩
+  let some chosen := select key.selector key.pk msg | throw (IO.userError "No selection")
+  let some d := prepare key chosen.forest | throw (IO.userError "No forest")
+  let share := Witness.setup w d
+  let some g := Witness.issue w msg reply | throw (IO.userError "ECDSA approval failed")
+  check "card + phone: same 6772 bytes as Sign"
+    (Witness.finish key.pk msg share (some g) == some sig)
+  let slot := chosen.slot 0
+  check "wrong leaf rejected"
+    (Witness.eval g {slot with leaf := slot.leaf + 1}).isNone
+  check "wrong forest rejected"
+    (Witness.assemble {share with forest := share.forest + 1} g).isNone
+  let wrong := share.masked.set 0 ((share.masked.get 0).set slot.leaf
+    (((share.masked.get 0).get slot.leaf) ^^^ 1))
+  check "changed phone contribution rejected by Verify"
+    (Witness.finish key.pk msg {share with masked := wrong} (some g)).isNone
+  check "no grant, no signature" (Witness.finish key.pk msg share none).isNone
+  check "changed reply rejected" (Witness.issue w msg (fixed 64 (flipByte (bytes reply) 0))).isNone
+  check "different message rejected" (Witness.issue w m2 reply).isNone
+  let other := {account with chainId := 2}
+  check "different network rejected" (Witness.issue {w with account := other} msg reply).isNone
+  demandTests key msg m2 sig

@@ -1,0 +1,16 @@
+name = "tangemMath"
+defaultTargets = ["vectors"]
+
+[leanOptions]
+warningAsError = true
+
+[[lean_lib]]
+name = "OneAccount"
+
+[[lean_lib]]
+name = "PQ"
+globs = ["PQ.+"]
+
+[[lean_exe]]
+name = "vectors"
+root = "Vectors"
