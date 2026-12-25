@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "test": "vitest run test/unit",
-    "typecheck": "tsc --noEmit --strict --target ES2023 --module NodeNext --allowImportingTsExtensions --skipLibCheck --types node src/pq/tangem.ts test/unit/tangem-pq.test.ts"
+    "test:interop": "cd lean && lake build testBackend && cd .. && vitest run test/integration",
+    "typecheck": "tsc --noEmit --strict --target ES2023 --module NodeNext --allowImportingTsExtensions --skipLibCheck --types node src/pq/tangem.ts test/unit/tangem-pq.test.ts test/integration/on-demand.test.ts"
   },
   "dependencies": {
     "@noble/curves": "1.9.1",

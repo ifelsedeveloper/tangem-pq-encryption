@@ -22,6 +22,16 @@ private def demandTests (key : ReferenceKey) (m1 m2 : Message) (sig1 : ByteArray
     0x808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f
   let phone : Demand.PhoneShare :=
     0xa622ce4bd1dd827eca7ce7198404bcf17349fae14d4cf6ad8d53927a4015c091
+  -- Exercise the independent, general-purpose SHAKE implementation at rate
+  -- boundaries and at the actual WOTS and FORS output lengths.
+  let header := bytes (n := 42) (fun i => (i.val*13+1).toUInt8)
+  let secret := packSeed (Demand.seedBytes seed)
+  let share := packSeed (Demand.seedBytes phone)
+  let gatePart := maskSeed secret share
+  for n in [0, 1, 135, 136, 137, 200, 800, 20480] do
+    let expected := shake256 (header ++ bytes (Demand.seedBytes seed)) n
+    check s!"two-input SHAKE256 matches ordinary SHAKE256, {n} bytes"
+      (seedXof secret header n == expected && sharedXof gatePart share header n == expected)
   let gate := Demand.enroll binding seed phone
   check "registered Standard PK" (bytes gate.account.pqKey == bytes key.pk && gate.used == 0)
   let a1 := fixed 64 (be 64 0x971f47bc560e5e1931b37633a1bd2b709c807cf8313681bddd837d7fbd650d43214f7968b01c985f92b5adabb68350ed87b28f045edf6afd47d6c23ba85ef9a4)
@@ -44,6 +54,9 @@ private def demandTests (key : ReferenceKey) (m1 m2 : Message) (sig1 : ByteArray
   let some sig2 := sign key m2 | throw (IO.userError "Reference signing failed")
   check "on demand: second forest matches Sign and Verify"
     (r2 == some sig2 && verify (bytes key.pk) (bytes m2) sig2)
+  -- Digest of the second signature from the original full-forest implementation.
+  check "second signature reference digest"
+    (shake256 sig2 32 == be 32 0xa4d1392161bf8bba27af19367b850cf92471643d7d3c6fa1ccc87853720e4132)
   let (g7, repeated) := Demand.request g6 m1 (some phone) (some a1)
   check "on demand: failed and repeated requests all charged"
     (repeated == some sig1 && g7.used == 7)

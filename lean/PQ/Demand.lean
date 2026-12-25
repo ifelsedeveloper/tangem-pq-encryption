@@ -80,6 +80,20 @@ theorem exhausted (g : Gate) (m : Message) (x : Option PhoneShare) (a : Option R
     (full : limit ≤ g.used) : request g m x a = (g, none) := by
   simp [request, Nat.not_lt.mpr full]
 
+/-- The gate may have spent requests but must retain the exact enrollment. -/
+def SameEnrollment (initial g : Gate) : Prop :=
+  g = {initial with used := g.used}
+
+theorem fresh (g : Gate) : SameEnrollment g g := rfl
+
+theorem preserved (initial g : Gate) (m : Message) (x : Option PhoneShare)
+    (a : Option Reply) (h : SameEnrollment initial g) :
+    SameEnrollment initial (request g m x a).1 := by
+  unfold SameEnrollment at *
+  rw [h]
+  unfold request
+  split <;> rfl
+
 -- A statement about the encoded seed inputs, not about tag collisions.
 theorem original_seed_iff (b : Binding) (seed : Seed) (phone x : PhoneShare) :
     Sponge.maskSeed (enroll b seed phone).gateShare (part x) = part seed ↔
@@ -118,17 +132,22 @@ theorem accepted (g : Gate) (m : Message) (phone : Option PhoneShare)
         · cases ok
   · simp [request, room] at ok
 
+/-- For any state reached after enrollment, while budget remains, the correct
+    inputs produce exactly the reference result with the same final check. -/
 theorem same_bytes (b : Binding) (seed : Seed) (phone : PhoneShare)
-    (m : Message) (a : Reply)
-    (ok : Card.approved (enroll b seed phone).account m a = true) :
-    (request (enroll b seed phone) m (some phone) (some a)).2 =
+    (g : Gate) (m : Message) (a : Reply)
+    (valid : SameEnrollment (enroll b seed phone) g) (room : g.used < limit)
+    (ok : Card.approved g.account m a = true) :
+    (request g m (some phone) (some a)).2 =
       (sign (keygen (seedBytes seed)) m).bind (checked (keygen (seedBytes seed)).pk m) := by
-  have room : (enroll b seed phone).used < limit := by exact Nat.zero_lt_succ _
-  have tx : phoneMatches (enroll b seed phone) phone = true := by
+  unfold SameEnrollment at valid
+  have tx : phoneMatches g phone = true := by
+    rw [valid]
     simp [phoneMatches, enroll]
   simp only [request, room, ↓reduceIte]
-  change complete (enroll b seed phone) m phone a = _
+  change complete g m phone a = _
   simp only [complete, tx, ok, Bool.and_self, ↓reduceIte]
+  rw [valid]
   change (signShared (keygen (seedBytes seed)).toRootCache
     (Sponge.maskSeed (Sponge.packSeed (seedBytes seed)) (part phone)) (part phone) m).bind _ = _
   rw [signShared_eq_sign]

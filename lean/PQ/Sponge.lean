@@ -20,7 +20,10 @@ private structure State where
   r4 : Row
   deriving Inhabited
 
-@[inline] private def rot (x n : UInt64) := (x <<< n) ||| (x >>> (64 - n))
+-- All rotation distances below lie in 1..63, so the two shifted parts
+-- have disjoint support. Handle the identity rotation separately.
+@[inline] private def rot (x n : UInt64) :=
+  if n % 64 == 0 then x else (x <<< n) ^^^ (x >>> (64 - n))
 
 @[inline] private def add (x y : Row) : Row :=
   ⟨x.a ^^^ y.a, x.b ^^^ y.b, x.c ^^^ y.c, x.d ^^^ y.d, x.e ^^^ y.e⟩
@@ -158,7 +161,12 @@ private def joint (s : PairState) : State :=
 private theorem rot_xor (a b k : UInt64) :
     rot (a ^^^ b) k = rot a k ^^^ rot b k := by
   unfold rot
-  bv_decide
+  split
+  · rfl
+  · rw [UInt64.shiftLeft_xor, UInt64.shiftRight_xor]
+    ac_rfl
+
+attribute [local irreducible] rot
 
 private theorem linear_pair (x y : State) :
     linear (joint (x, y)) = joint (linear x, linear y) := by
@@ -168,7 +176,9 @@ private theorem linear_pair (x y : State) :
 private theorem row_pair (x y : Row) (rc : UInt64) :
     add (leftRow x y rc) (rightRow x y) = finishRow (add x y) rc := by
   unfold finishRow leftRow rightRow add chi first second
-  congr 1 <;> bv_decide
+  congr 1 <;> apply UInt64.toBitVec_inj.mp <;> apply BitVec.eq_of_getElem_eq <;>
+    intro i hi <;> simp only [UInt64.toBitVec_xor, UInt64.toBitVec_not, UInt64.toBitVec_and,
+      BitVec.getElem_xor, BitVec.getElem_and, BitVec.getElem_not] <;> grind
 
 private theorem round_pair (s : PairState) (rc : UInt64) :
     joint (pairRound s rc) = round (joint s) rc := by
