@@ -46,6 +46,11 @@ def enroll (binding : Binding) (seed : Seed) (phone : PhoneShare) : Gate :=
   }
   ⟨account, cache, Sponge.maskSeed (part seed) (part phone), tag account phone, 0⟩
 
+-- A trusted registrar can issue less than a full key's lifetime to a new
+-- installation. No operation on an existing Gate can reset its counter.
+def enrollReserved (binding : Binding) (seed : Seed) (phone : PhoneShare) (quota : Nat) : Gate :=
+  {enroll binding seed phone with used := limit - quota}
+
 def phoneMatches (g : Gate) (phone : PhoneShare) : Bool :=
   tag g.account phone == g.phoneTag
 

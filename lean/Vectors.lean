@@ -1,4 +1,5 @@
 import PQ.Isolated
+import PQ.Recovery
 
 open TangemPQ TangemPQ.Sphincs TangemPQ.Sponge TangemPQ.OneAccount
 
@@ -50,6 +51,52 @@ private def isolatedTests (gate : Demand.Gate) (phone : Demand.PhoneShare)
     (noCard.issued.isEmpty && noCard.replies == [none, none] &&
       noCard.replies == publicRun.replies && bytes noCard.target == bytes publicRun.target &&
       noCard.signature == publicRun.signature && noCard.signature.isEmpty)
+
+-- Public software fixtures. The 32-byte value here models a protected card
+-- input. No live NFC card or ordinary app-visible reply supplies this input.
+private def recoveryTests (binding : Demand.Binding) (m : Message) (x : Demand.PhoneShare) :
+    IO Unit := do
+  let p : Recovery.Profile := ⟨binding, 3⟩
+  let material : Recovery.Material :=
+    0x808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f
+  -- Independently computed with @noble/hashes kmac256.
+  let seed := Recovery.derive p material
+  check "recovery: dedicated card KDF matches independent vector"
+    (seed == 0xbac51650f769cb4c6e94b31691ac236a541af958c26527745e85d79d2c29af45)
+  let other : Recovery.Profile := {p with binding := {binding with chainId := 2}}
+  check "recovery: separate network and account index"
+    (seed != Recovery.derive other material && seed != Recovery.derive {p with keyIndex := 4} material)
+  let [first, backup] := Recovery.provision p material .two
+    | throw (IO.userError "Expected two card reserves")
+  check "recovery: no zero or oversized reservation"
+    ((Recovery.activate first x 0).isNone && (Recovery.activate backup x (backup.left+1)).isNone)
+  let some (a, old) := Recovery.activate first x 2
+    | throw (IO.userError "First activation failed")
+  let reply := fixed 64 (be 64 0x29d6779e9af1523b2a63683a5d2a39d1a4d2bfd4c405be7190cc8d69b342c5b97f3a3ef2cea67afae602d0acea38564fa9939f2086c00193e7ec5bc53ffa70bc)
+  let (old, sig) := Demand.request old m (some x) (some reply)
+  -- Replacement phone receives only the backup card and a fresh local share.
+  let y : Demand.PhoneShare :=
+    0x211c4f7466a8a74e70fd43909c23c817fa9b6814703ea3e6e3dda4ec4d092a59
+  let some (b, restored) := Recovery.activate backup y 3
+    | throw (IO.userError "Backup activation failed")
+  let pk := bytes restored.account.pqKey
+  check "recovery: same pinned PK after phone loss"
+    (pk == bytes old.account.pqKey &&
+      pk == be 40 0xf44b86b9251bd427dc803a9bce5da128568c8acfcd3d3be5dadbf4506bbcd2a88e45f632d9174fa2 &&
+      !Recovery.matchesKey backup.pk (fixed 40 (flipByte pk 39)))
+  let (restored, wrong) := Demand.request restored m (some x) (some reply)
+  let (restored, missing) := Demand.request restored m (some y) none
+  check "recovery: old share and missing card reply both refused" (wrong.isNone && missing.isNone)
+  let (restored, again) := Demand.request restored m (some y) (some reply)
+  let some original := sig | throw (IO.userError "No original signature")
+  check "recovery: identical verified 6772 bytes with a fresh phone share"
+    (again == some original && original.size == 6772 && verify pk (bytes m) original)
+  let (old, last) := Demand.request old m (some x) (some reply)
+  check "recovery: both installations together consume exactly the two reservations"
+    (last == some original && old.used == Demand.limit && restored.used == Demand.limit &&
+      a.left + b.left + 5 == Demand.limit &&
+      (Demand.request restored m (some y) (some reply)).2.isNone &&
+      (Demand.request old m (some x) (some reply)).2.isNone)
 
 -- No message is used at registration. The card fixtures below were generated
 -- with noble/secp256k1 using a disposable test scalar of 32 repeated 0x5a bytes.
@@ -112,6 +159,7 @@ private def demandTests (key : ReferenceKey) (m1 m2 : Message) (sig1 : ByteArray
   check "the reference signer receives only authorized messages, including repeats"
     (sim.signed.map bytes == [bytes m1, bytes m2, bytes m1])
   isolatedTests gate phone key m1 m2 a1 a2 sig1 sig2
+  recoveryTests binding m1 phone
   let mut last := g7
   for _ in [g7.used:Demand.limit-1] do
     last := (Demand.request last m1 none none).1
