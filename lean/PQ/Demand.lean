@@ -49,6 +49,10 @@ def enroll (binding : Binding) (seed : Seed) (phone : PhoneShare) : Gate :=
 def phoneMatches (g : Gate) (phone : PhoneShare) : Bool :=
   tag g.account phone == g.phoneTag
 
+-- With the enrolled phone share exposed, the tag comparison is public.
+def sameTag (a : Account) (phone candidate : PhoneShare) : Bool :=
+  tag a candidate == tag a phone
+
 -- Do not release any intermediate signing material, even to an authorized caller.
 private def checked (pk : PublicKey) (m : Message) (sig : ByteArray) : Option ByteArray :=
   if verify (bytes pk) (bytes m) sig then some sig else none
@@ -85,6 +89,13 @@ def SameEnrollment (initial g : Gate) : Prop :=
   g = {initial with used := g.used}
 
 theorem fresh (g : Gate) : SameEnrollment g g := rfl
+
+theorem registered_tag (b : Binding) (seed : Seed) (phone : PhoneShare)
+    {g : Gate} (reg : SameEnrollment (enroll b seed phone) g) (x : PhoneShare) :
+    phoneMatches g x = sameTag g.account phone x := by
+  unfold SameEnrollment at reg
+  rw [reg]
+  rfl
 
 theorem preserved (initial g : Gate) (m : Message) (x : Option PhoneShare)
     (a : Option Reply) (h : SameEnrollment initial g) :

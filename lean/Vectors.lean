@@ -1,5 +1,4 @@
-import PQ.Witness
-import PQ.Demand
+import PQ.Isolated
 
 open TangemPQ TangemPQ.Sphincs TangemPQ.Sponge TangemPQ.OneAccount
 
@@ -8,6 +7,49 @@ private def check (label : String) (ok : Bool) : IO Unit := do
   IO.println s!"ok: {label}"
 
 private def flipByte (b : ByteArray) (i : Nat) := b.set! i (b[i]! ^^^ 1)
+
+-- A stateful card declines the first request. The app branches on both
+-- interfaces, including on an old approval submitted for a different message.
+private def isolatedTests (gate : Demand.Gate) (phone : Demand.PhoneShare)
+    (key : ReferenceKey) (m1 m2 : Message) (a1 a2 : Reply) (s1 s2 : ByteArray) : IO Unit := do
+  let d1 := Card.digest gate.account.toPublicAccount m1
+  let d2 := Card.digest gate.account.toPublicAccount m2
+  let card : Isolated.CardAPI Nat := fun n d =>
+    if n == 1 && bytes d == bytes d1 then (2, some a1)
+    else if n == 2 && bytes d == bytes d2 then (3, some a2)
+    else (n+1, none)
+  let app : Isolated.App := fun a x =>
+    let first := Card.digest a.toPublicAccount m1
+    .card first fun denied =>
+    .gate ⟨m1, some x, denied⟩ fun bad =>
+    if bad.isSome then .finish m1 .empty else
+    .card first fun reply =>
+    .gate ⟨m1, some x, reply⟩ fun answer =>
+    if answer.isNone then .finish m1 .empty else
+    .gate ⟨m2, some x, reply⟩ fun stale =>
+    if stale.isSome then .finish m2 .empty else
+    .card (Card.digest a.toPublicAccount m2) fun fresh =>
+    .gate ⟨m2, some x, fresh⟩ fun result => .finish m2 (result.getD .empty)
+  let program := app gate.account phone
+  let v := Isolated.play Isolated.realStep card gate 0 program
+  let model := Isolated.simulateApp gate.account phone (sign key) card 0 app
+  check "isolated: adaptive requests include refusals and a stale reply"
+    (v.replies == [none, some s1, none, some s2] && v.replies == model.replies)
+  let log := fun (t : Isolated.View) => t.issued.map fun (d, r) => (bytes d, bytes r)
+  check "isolated: only actual raw card replies are logged"
+    (log v == [(bytes d1, bytes a1), (bytes d2, bytes a2)] && log v == log model)
+  check "isolated: only the two authorized messages reach the reference signer"
+    ((Isolated.schedule gate.account phone 0 model.calls).map bytes == [bytes m1, bytes m2])
+  check "isolated: both runs finish with the same verified Standard signature"
+    (bytes v.target == bytes m2 && bytes v.target == bytes model.target &&
+      v.signature == model.signature && verify (bytes key.pk) (bytes m2) v.signature)
+  let absent : Isolated.CardAPI Unit := fun _ _ => ((), none)
+  let noCard := Isolated.play Isolated.realStep absent gate () program
+  let publicRun := Isolated.offline program
+  check "isolated: no card responses reproduce the public refusal branch"
+    (noCard.issued.isEmpty && noCard.replies == [none, none] &&
+      noCard.replies == publicRun.replies && bytes noCard.target == bytes publicRun.target &&
+      noCard.signature == publicRun.signature && noCard.signature.isEmpty)
 
 -- No message is used at registration. The card fixtures below were generated
 -- with noble/secp256k1 using a disposable test scalar of 32 repeated 0x5a bytes.
@@ -60,6 +102,16 @@ private def demandTests (key : ReferenceKey) (m1 m2 : Message) (sig1 : ByteArray
   let (g7, repeated) := Demand.request g6 m1 (some phone) (some a1)
   check "on demand: failed and repeated requests all charged"
     (repeated == some sig1 && g7.used == 7)
+  let calls : List TangemPQ.Authorization.Call := [
+    ⟨m1, some phone, some a1⟩, ⟨m2, none, some a2⟩, ⟨m2, some (phone ^^^ 1), some a2⟩,
+    ⟨m2, some phone, none⟩, ⟨m2, some phone, some a1⟩,
+    ⟨m2, some phone, some a2⟩, ⟨m1, some phone, some a1⟩]
+  let sim := TangemPQ.Authorization.simulate gate.account phone (sign key) gate.used calls
+  check "the seven observed gate answers match the isolated oracle model"
+    (sim.replies == [r1, noPhone, wrongPhone, noCard, wrongCard, r2, repeated])
+  check "the reference signer receives only authorized messages, including repeats"
+    (sim.signed.map bytes == [bytes m1, bytes m2, bytes m1])
+  isolatedTests gate phone key m1 m2 a1 a2 sig1 sig2
   let mut last := g7
   for _ in [g7.used:Demand.limit-1] do
     last := (Demand.request last m1 none none).1
